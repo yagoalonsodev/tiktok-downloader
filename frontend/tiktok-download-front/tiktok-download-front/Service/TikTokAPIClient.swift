@@ -72,8 +72,14 @@ final class TikTokAPIClient {
     }
 
     func listDownloads() async throws -> [VideoInfo] {
-        let url = BackendConfig.apiBaseURL.appendingPathComponent("api/videos")
-        let (data, response) = try await session.data(from: url)
+        let url = BackendConfig.apiBaseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("videos")
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+
+        let (data, response) = try await session.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)

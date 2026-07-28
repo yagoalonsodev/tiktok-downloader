@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 try:
     from ..models.download import (
@@ -121,8 +121,15 @@ def get_video_info(
 @router.get("", response_model=DownloadedVideosResponse)
 def list_downloaded_videos(
     service: TikTokDownloaderService = Depends(get_downloader_service),
-) -> DownloadedVideosResponse:
-    return DownloadedVideosResponse(videos=service.list_downloads())
+) -> Any:
+    payload = DownloadedVideosResponse(videos=service.list_downloads())
+    return JSONResponse(
+        content=payload.model_dump(),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 @router.get("/files/{filename}", response_model=None)

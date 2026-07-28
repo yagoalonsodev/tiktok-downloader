@@ -1,6 +1,8 @@
 import json
 import logging
 import os
+import re
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +27,28 @@ class TikTokDownloadError(Exception):
 ProgressCallback = Callable[[float, str], None]
 
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mkv", ".mov"}
+
+# Supabase Storage still rejects many non-ASCII / special chars with InvalidKey.
+_SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_storage_filename(filename: str) -> str:
+    """Return an S3/Supabase-safe object filename (basename only)."""
+    raw_name = Path(filename).name
+    stem = Path(raw_name).stem
+    suffix = Path(raw_name).suffix.lower()
+    if suffix not in VIDEO_EXTENSIONS:
+        suffix = ".mp4"
+
+    normalized = unicodedata.normalize("NFKD", stem)
+    ascii_stem = normalized.encode("ascii", "ignore").decode("ascii")
+    ascii_stem = _SAFE_KEY_RE.sub("-", ascii_stem).strip(".-_")
+    if not ascii_stem:
+        ascii_stem = f"video-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+
+    # Keep keys reasonably short for Storage constraints.
+    ascii_stem = ascii_stem[:80].rstrip(".-_")
+    return f"{ascii_stem}{suffix}"
 
 
 def _encode_object_path(object_name: str) -> str:
@@ -280,11 +304,13 @@ class TikTokDownloaderService:
         return self._output_dir
 
     def _build_ydl_opts(self, progress_hook: ProgressCallback | None = None) -> dict:
+        # Use extractor id (ASCII) instead of title to avoid InvalidKey on upload.
         opts: dict = {
-            "outtmpl": str(self._output_dir / "%(title)s.%(ext)s"),
+            "outtmpl": str(self._output_dir / "%(id)s.%(ext)s"),
             "format": "best",
             "quiet": True,
             "no_warnings": True,
+            "restrictfilenames": True,
         }
 
         if progress_hook is not None:
@@ -302,6 +328,22 @@ class TikTokDownloaderService:
             opts["progress_hooks"] = [hook]
 
         return opts
+
+    def _finalize_local_file(self, file_path: Path, info: dict) -> Path:
+        """Rename downloaded file to a Supabase-safe filename."""
+        video_id = str(info.get("id") or "").strip()
+        preferred = video_id if video_id else file_path.stem
+        safe_name = sanitize_storage_filename(f"{preferred}{file_path.suffix or '.mp4'}")
+        target = self._output_dir / safe_name
+
+        if file_path.resolve() == target.resolve():
+            return target
+
+        if target.exists():
+            target.unlink()
+
+        file_path.rename(target)
+        return target
 
     def download(
         self,
@@ -321,7 +363,7 @@ class TikTokDownloaderService:
         except Exception as exc:
             raise TikTokDownloadError(str(exc)) from exc
 
-        file_path = Path(filename)
+        file_path = self._finalize_local_file(Path(filename), info)
         if progress_hook is not None:
             progress_hook(100.0, "Descarga completada.")
 
@@ -368,20 +410,27 @@ class TikTokDownloaderService:
         if not self._storage.enabled:
             return
 
-        object_name = f"videos/{video.filename}"
+        safe_filename = sanitize_storage_filename(video.filename)
+        object_name = f"videos/{safe_filename}"
         local_path = self._output_dir / video.filename
+        if not local_path.exists():
+            local_path = self._output_dir / safe_filename
+
         self._storage.upload_file(local_path, object_name)
+
+        # Keep API/list filenames aligned with the Storage key.
+        video.filename = safe_filename
 
         existing = self._storage.load_json("metadata/videos.json") or {"videos": []}
         entries = [
             item
             for item in existing.get("videos", [])
-            if isinstance(item, dict) and item.get("filename") != video.filename
+            if isinstance(item, dict) and item.get("filename") != safe_filename
         ]
         entries.append(
             {
                 "title": video.title,
-                "filename": video.filename,
+                "filename": safe_filename,
                 "duration": video.duration,
                 "uploader": video.uploader,
                 "size": video.size,

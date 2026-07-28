@@ -7,6 +7,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import Photos
 import PhotosUI
 import UniformTypeIdentifiers
 
@@ -159,6 +160,12 @@ struct DownloadedVideosScreen: View {
                     Task { await viewModel.refreshDownloads() }
                 }
             }
+            .task {
+                await viewModel.refreshDownloads()
+            }
+            .refreshable {
+                await viewModel.refreshDownloads()
+            }
         }
     }
 }
@@ -249,23 +256,20 @@ struct DownloadedVideoRow: View {
     private func saveToPhotos() {
         Task {
             do {
-                _ = try await TikTokAPIClient.shared.downloadVideoFile(named: video.filename)
-                guard let filename = video.filename.split(separator: "/").last else { return }
-                let fileManager = FileManager.default
+                let fileURL = try await TikTokAPIClient.shared.downloadVideoFile(named: video.filename)
 
-                if let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
-                    let filePath = documentsPath.appendingPathComponent(String(filename))
-
-                    await MainActor.run {
-                        PHPhotoLibrary.shared().performChanges {
-                            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: filePath)
-                        } completionHandler: { _, error in
-                            print(error?.localizedDescription ?? "Video guardado en Fotos")
-                        }
-                    }
+                let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                guard status == .authorized || status == .limited else {
+                    print("Permiso denegado para guardar en Fotos")
+                    return
                 }
+
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+                }
+                print("Video guardado en Fotos")
             } catch {
-                print("No se pudo preparar el vídeo para guardar en Fotos: \(error.localizedDescription)")
+                print("No se pudo guardar el vídeo en Fotos: \(error.localizedDescription)")
             }
         }
     }

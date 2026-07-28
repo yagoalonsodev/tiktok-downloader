@@ -31,6 +31,24 @@ app.add_middleware(
 app.include_router(download_router)
 
 
+@app.get("/")
+def root() -> dict[str, object]:
+    return {
+        "name": "TikTok Downloader API",
+        "status": "ok",
+        "docs": "/docs",
+        "health": "/health",
+        "endpoints": {
+            "download": "POST /api/videos/download",
+            "download_progress": "POST /api/videos/download/progress",
+            "info": "POST /api/videos/info",
+            "list": "GET /api/videos",
+            "file": "GET /api/videos/files/{filename}",
+            "cleanup": "POST /api/videos/cleanup",
+        },
+    }
+
+
 @app.get("/health")
 def health_check() -> dict[str, str]:
     try:

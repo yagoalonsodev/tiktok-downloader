@@ -33,7 +33,11 @@ final class DownloadViewModel: ObservableObject {
 
     func refreshDownloads() async {
         do {
-            videos = try await TikTokAPIClient.shared.listDownloads()
+            let remoteVideos = try await TikTokAPIClient.shared.listDownloads()
+            videos = remoteVideos
+            if !remoteVideos.isEmpty {
+                errorMessage = nil
+            }
         } catch {
             errorMessage = error.localizedDescription
             statusMessage = "No se pudo cargar la lista de descargas"
@@ -65,12 +69,17 @@ final class DownloadViewModel: ObservableObject {
                         } else if event.status == "complete" {
                             self.isDownloading = false
                             self.statusMessage = event.message
-                            Task {
-                                await self.refreshDownloads()
+                            if let video = event.video {
+                                self.upsertLocalVideo(video)
                             }
                         }
                     }
                 }
+
+                await MainActor.run {
+                    self.isDownloading = false
+                }
+                await refreshDownloads()
             } catch {
                 await MainActor.run {
                     self.isDownloading = false
@@ -78,6 +87,14 @@ final class DownloadViewModel: ObservableObject {
                     self.statusMessage = "La descarga ha fallado"
                 }
             }
+        }
+    }
+
+    private func upsertLocalVideo(_ video: VideoInfo) {
+        if let index = videos.firstIndex(where: { $0.filename == video.filename }) {
+            videos[index] = video
+        } else {
+            videos.insert(video, at: 0)
         }
     }
 }
