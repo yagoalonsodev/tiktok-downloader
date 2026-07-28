@@ -1,10 +1,21 @@
+import json
+import logging
+import os
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
+import requests
 import yt_dlp
 
-from app.models.download import DownloadResponse, VideoInfo
+try:
+    from ..models.download import DownloadResponse, VideoInfo
+except ImportError:  # pragma: no cover - fallback for local/script execution
+    from app.models.download import DownloadResponse, VideoInfo
+
+
+logger = logging.getLogger(__name__)
 
 
 class TikTokDownloadError(Exception):
@@ -16,10 +27,253 @@ ProgressCallback = Callable[[float, str], None]
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mkv", ".mov"}
 
 
+def _encode_object_path(object_name: str) -> str:
+    """Encode each path segment but keep '/' so Storage folders work."""
+    return "/".join(quote(segment, safe="") for segment in object_name.split("/"))
+
+
+def _request_error_detail(exc: requests.RequestException) -> str:
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        body = (exc.response.text or "")[:300]
+        return f"{exc.response.status_code}: {body or exc}"
+    return str(exc)
+
+
+class SupabaseStorageClient:
+    def __init__(self) -> None:
+        self.base_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+        self.bucket = os.getenv("SUPABASE_BUCKET", "videos").strip() or "videos"
+        self.service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+        self.public_bucket = os.getenv("SUPABASE_PUBLIC_BUCKET", "false").lower() == "true"
+        self.enabled = bool(self.base_url and self.bucket and self.service_key)
+
+        if self.base_url and self.bucket and not self.service_key:
+            logger.warning(
+                "Supabase Storage desactivado: falta SUPABASE_SERVICE_ROLE_KEY"
+            )
+
+    def _headers(self, content_type: str | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "apikey": self.service_key,
+            "Authorization": f"Bearer {self.service_key}",
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers
+
+    def _object_url(self, object_name: str) -> str:
+        return (
+            f"{self.base_url}/storage/v1/object/"
+            f"{self.bucket}/{_encode_object_path(object_name)}"
+        )
+
+    def _authenticated_object_url(self, object_name: str) -> str:
+        return (
+            f"{self.base_url}/storage/v1/object/authenticated/"
+            f"{self.bucket}/{_encode_object_path(object_name)}"
+        )
+
+    def upload_file(self, file_path: Path, object_name: str) -> str:
+        if not self.enabled:
+            raise TikTokDownloadError("Supabase Storage no está configurado.")
+
+        if not file_path.exists() or not file_path.is_file():
+            raise TikTokDownloadError(f"Archivo local no encontrado: {file_path.name}")
+
+        try:
+            with file_path.open("rb") as fh:
+                response = requests.post(
+                    self._object_url(object_name),
+                    headers={
+                        **self._headers("application/octet-stream"),
+                        "x-upsert": "true",
+                    },
+                    data=fh,
+                    timeout=120,
+                )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise TikTokDownloadError(
+                f"Error al subir el vídeo a Supabase Storage: {_request_error_detail(exc)}"
+            ) from exc
+
+        return self.get_access_url(object_name)
+
+    def upload_json(self, object_name: str, payload: dict) -> None:
+        if not self.enabled:
+            return
+
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            **self._headers("application/json"),
+            "x-upsert": "true",
+            "cache-control": "no-cache",
+        }
+
+        try:
+            # PUT is the reliable upsert path for existing objects in Supabase Storage.
+            response = requests.put(
+                self._object_url(object_name),
+                headers=headers,
+                data=body,
+                timeout=30,
+            )
+            if response.status_code == 404:
+                response = requests.post(
+                    self._object_url(object_name),
+                    headers=headers,
+                    data=body,
+                    timeout=30,
+                )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise TikTokDownloadError(
+                f"Error al guardar metadata en Supabase Storage: {_request_error_detail(exc)}"
+            ) from exc
+
+    def load_json(self, object_name: str) -> dict | None:
+        if not self.enabled:
+            return None
+
+        try:
+            response = requests.get(
+                self._authenticated_object_url(object_name),
+                headers=self._headers(),
+                timeout=30,
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json()
+        except requests.RequestException:
+            return None
+
+    def list_objects(self, prefix: str = "") -> list[str]:
+        if not self.enabled:
+            return []
+
+        names: list[str] = []
+        offset = 0
+        limit = 100
+
+        try:
+            while True:
+                response = requests.post(
+                    f"{self.base_url}/storage/v1/object/list/{self.bucket}",
+                    headers=self._headers("application/json"),
+                    json={
+                        "prefix": prefix,
+                        "limit": limit,
+                        "offset": offset,
+                        "sortBy": {"column": "name", "order": "asc"},
+                    },
+                    timeout=30,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if not isinstance(payload, list) or not payload:
+                    break
+
+                for item in payload:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("name")
+                    if not name or str(name).endswith("/"):
+                        continue
+                    # Folder placeholders in Storage usually have id=null and no metadata.
+                    if item.get("id") is None and item.get("metadata") is None:
+                        continue
+                    full_name = f"{prefix}{name}" if prefix else name
+                    names.append(full_name)
+
+                if len(payload) < limit:
+                    break
+                offset += limit
+        except requests.RequestException:
+            return names
+
+        return names
+
+    def delete_objects(self, object_names: list[str]) -> bool:
+        if not self.enabled or not object_names:
+            return False
+
+        try:
+            response = requests.delete(
+                f"{self.base_url}/storage/v1/object/{self.bucket}",
+                headers=self._headers("application/json"),
+                json={"prefixes": object_names},
+                timeout=30,
+            )
+            return response.status_code in {200, 204}
+        except requests.RequestException:
+            return False
+
+    def public_url(self, object_name: str) -> str:
+        return (
+            f"{self.base_url}/storage/v1/object/public/"
+            f"{self.bucket}/{_encode_object_path(object_name)}"
+        )
+
+    def create_signed_url(self, object_name: str, expires_in: int = 3600) -> str:
+        try:
+            response = requests.post(
+                (
+                    f"{self.base_url}/storage/v1/object/sign/"
+                    f"{self.bucket}/{_encode_object_path(object_name)}"
+                ),
+                headers=self._headers("application/json"),
+                json={"expiresIn": expires_in},
+                timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            signed_path = payload.get("signedURL") or payload.get("signedUrl")
+            if not signed_path:
+                raise TikTokDownloadError("Supabase no devolvió signed URL.")
+            if signed_path.startswith("http://") or signed_path.startswith("https://"):
+                return signed_path
+            return f"{self.base_url}/storage/v1{signed_path}"
+        except requests.RequestException as exc:
+            raise TikTokDownloadError(
+                f"Error al crear signed URL en Supabase: {_request_error_detail(exc)}"
+            ) from exc
+
+    def get_access_url(self, object_name: str) -> str:
+        if self.public_bucket:
+            return self.public_url(object_name)
+        return self.create_signed_url(object_name)
+
+    def object_exists(self, object_name: str) -> bool:
+        if not self.enabled:
+            return False
+
+        try:
+            response = requests.head(
+                self._authenticated_object_url(object_name),
+                headers=self._headers(),
+                timeout=15,
+            )
+            if response.status_code == 200:
+                return True
+            # Some Storage setups reject HEAD; fall back to a tiny GET.
+            response = requests.get(
+                self._authenticated_object_url(object_name),
+                headers={**self._headers(), "Range": "bytes=0-0"},
+                timeout=15,
+            )
+            return response.status_code in {200, 206}
+        except requests.RequestException:
+            return False
+
+
 class TikTokDownloaderService:
     def __init__(self, output_dir: Path | None = None) -> None:
-        self._output_dir = output_dir or Path("downloads")
+        if output_dir is None:
+            output_dir = Path(os.getenv("DOWNLOADS_DIR", "/tmp/tiktok-downloads"))
+        self._output_dir = output_dir
         self._output_dir.mkdir(parents=True, exist_ok=True)
+        self._storage = SupabaseStorageClient()
 
     @property
     def output_dir(self) -> Path:
@@ -48,16 +302,6 @@ class TikTokDownloaderService:
             opts["progress_hooks"] = [hook]
 
         return opts
-
-    def _video_info_from_file(self, path: Path) -> VideoInfo:
-        stat = path.stat()
-        return VideoInfo(
-            title=path.stem,
-            filename=path.name,
-            duration=None,
-            uploader=None,
-            size=stat.st_size,
-        )
 
     def download(
         self,
@@ -89,6 +333,8 @@ class TikTokDownloaderService:
             size=file_path.stat().st_size if file_path.exists() else None,
         )
 
+        self._store_video_metadata(video)
+
         return DownloadResponse(
             success=True,
             message="Vídeo descargado correctamente.",
@@ -118,25 +364,75 @@ class TikTokDownloaderService:
             size=None,
         )
 
+    def _store_video_metadata(self, video: VideoInfo) -> None:
+        if not self._storage.enabled:
+            return
+
+        object_name = f"videos/{video.filename}"
+        local_path = self._output_dir / video.filename
+        self._storage.upload_file(local_path, object_name)
+
+        existing = self._storage.load_json("metadata/videos.json") or {"videos": []}
+        entries = [
+            item
+            for item in existing.get("videos", [])
+            if isinstance(item, dict) and item.get("filename") != video.filename
+        ]
+        entries.append(
+            {
+                "title": video.title,
+                "filename": video.filename,
+                "duration": video.duration,
+                "uploader": video.uploader,
+                "size": video.size,
+                "object_name": object_name,
+                "created_at": datetime.utcnow().isoformat(),
+            }
+        )
+        self._storage.upload_json("metadata/videos.json", {"videos": entries})
+
     def list_downloads(self) -> list[VideoInfo]:
+        metadata = self._storage.load_json("metadata/videos.json")
+        if metadata and isinstance(metadata.get("videos"), list):
+            videos: list[VideoInfo] = []
+            for item in metadata["videos"]:
+                if not isinstance(item, dict):
+                    continue
+                filename = item.get("filename", "")
+                if not filename:
+                    continue
+                videos.append(
+                    VideoInfo(
+                        title=item.get("title", "Sin título"),
+                        filename=filename,
+                        duration=item.get("duration"),
+                        uploader=item.get("uploader"),
+                        size=item.get("size"),
+                    )
+                )
+            return sorted(videos, key=lambda video: video.filename, reverse=True)
+
         videos: list[VideoInfo] = []
 
-        for path in self._output_dir.iterdir():
-            if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
-                continue
+        if self._output_dir.exists():
+            for path in self._output_dir.iterdir():
+                if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+                    continue
 
-            stat = path.stat()
-            videos.append(
-                VideoInfo(
-                    title=path.stem,
-                    filename=path.name,
-                    duration=None,
-                    uploader=None,
-                    size=stat.st_size,
+                videos.append(
+                    VideoInfo(
+                        title=path.stem,
+                        filename=path.name,
+                        duration=None,
+                        uploader=None,
+                        size=path.stat().st_size,
+                    )
                 )
-            )
 
-        videos.sort(key=lambda video: self._output_dir.joinpath(video.filename).stat().st_mtime, reverse=True)
+            videos.sort(
+                key=lambda video: self._output_dir.joinpath(video.filename).stat().st_mtime,
+                reverse=True,
+            )
         return videos
 
     def get_file_path(self, filename: str) -> Path:
@@ -152,6 +448,38 @@ class TikTokDownloaderService:
             raise TikTokDownloadError("Tipo de archivo no permitido.")
 
         return file_path.resolve()
+
+    def get_file_url(self, filename: str) -> str:
+        safe_name = Path(filename).name
+        if safe_name != filename:
+            raise TikTokDownloadError("Nombre de archivo no válido.")
+
+        if self._storage.enabled:
+            object_name = f"videos/{safe_name}"
+            if self._storage.object_exists(object_name):
+                return self._storage.get_access_url(object_name)
+
+            # Fallback to local file if upload never reached storage.
+            local_path = self._output_dir / safe_name
+            if local_path.exists() and local_path.is_file():
+                return local_path.as_posix()
+
+            raise TikTokDownloadError("Archivo no encontrado en el bucket.")
+
+        return self.get_file_path(filename).as_posix()
+
+    def cleanup_downloads(self) -> None:
+        if self._storage.enabled:
+            to_delete = self._storage.list_objects("videos/")
+            to_delete.extend(self._storage.list_objects("metadata/"))
+            if to_delete:
+                self._storage.delete_objects(to_delete)
+            self._storage.upload_json("metadata/videos.json", {"videos": []})
+
+        if self._output_dir.exists():
+            for path in self._output_dir.iterdir():
+                if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+                    path.unlink(missing_ok=True)
 
     def file_modified_at(self, filename: str) -> datetime:
         return datetime.fromtimestamp(self.get_file_path(filename).stat().st_mtime)

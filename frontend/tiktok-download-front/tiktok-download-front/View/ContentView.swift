@@ -1,0 +1,378 @@
+//
+//  ContentView.swift
+//  tiktok-download-front
+//
+//  Created by Yago Alonso on 29/06/2026.
+//
+import SwiftUI
+import AVFoundation
+import AVKit
+import PhotosUI
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @StateObject private var viewModel = DownloadViewModel()
+
+    var body: some View {
+        TabView {
+            DownloadScreen(viewModel: viewModel)
+                .tabItem {
+                    Label("Descargar", systemImage: "arrow.down.circle")
+                }
+
+            DownloadedVideosScreen(viewModel: viewModel)
+                .tabItem {
+                    Label("Guardados", systemImage: "tray.full")
+                }
+        }
+        .task {
+            await viewModel.checkConnection()
+        }
+    }
+}
+
+struct DownloadScreen: View {
+    @ObservedObject var viewModel: DownloadViewModel
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    header
+                    inputSection
+                    downloadButton
+
+                    if viewModel.isDownloading || viewModel.progress > 0 {
+                        progressSection
+                    }
+
+                    if let errorMessage = viewModel.errorMessage {
+                        Text(errorMessage)
+                            .foregroundColor(.red)
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    statusCard
+                }
+                .padding()
+            }
+            .navigationTitle("Descargar TikTok")
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: 8) {
+            Text("TikTok Downloader")
+                .font(.title2.bold())
+            Text("Pega el enlace del TikTok para descargar y sigue el progreso")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    private var inputSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Enlace de TikTok")
+                .font(.headline)
+            TextField("https://www.tiktok.com/@user/video/123", text: $viewModel.urlText)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+        }
+    }
+
+    private var downloadButton: some View {
+        Button(action: viewModel.downloadVideo) {
+            HStack {
+                if viewModel.isDownloading {
+                    ProgressView()
+                        .tint(.white)
+                }
+                Text(viewModel.isDownloading ? "Descargando..." : "Iniciar descarga")
+                    .bold()
+            }
+            .frame(maxWidth: .infinity)
+            .padding()
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(viewModel.isDownloading)
+    }
+
+    private var progressSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ProgressView(value: viewModel.progress / 100)
+                .progressViewStyle(.linear)
+                .tint(.blue)
+            HStack {
+                Text(viewModel.statusMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(Int(viewModel.progress)) %")
+                    .font(.subheadline.bold())
+            }
+        }
+        .padding()
+        .background(Color.gray.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(viewModel.isConnected ? "Backend conectado" : "Sin conexión al backend")
+                .font(.footnote.bold())
+            Text(viewModel.isConnected ? "Puedes descargar desde el servidor." : "Comprueba tu backend o la red.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.gray.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+struct DownloadedVideosScreen: View {
+    @ObservedObject var viewModel: DownloadViewModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if viewModel.videos.isEmpty {
+                    Section {
+                        Text("No hay vídeos descargados todavía.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section("Mis TikToks descargados") {
+                        ForEach(viewModel.videos) { video in
+                            DownloadedVideoRow(video: video)
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("Descargados")
+            .toolbar {
+                Button("Actualizar") {
+                    Task { await viewModel.refreshDownloads() }
+                }
+            }
+        }
+    }
+}
+
+struct DownloadedVideoRow: View {
+    let video: VideoInfo
+    @State private var showingPlayer = false
+    @State private var showingFileSaver = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            // Thumbnail cuadrado
+            VStack {
+                if let thumbnail = video.thumbnail, !thumbnail.isEmpty {
+                    AsyncImage(url: URL(string: thumbnail)) { phase in
+                        switch phase {
+                        case .empty:
+                            Color.gray.opacity(0.3)
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .scaledToFill()
+                        case .failure:
+                            Image(systemName: "video.fill")
+                                .foregroundStyle(.gray)
+                        @unknown default:
+                            Color.gray
+                        }
+                    }
+                } else {
+                    Image(systemName: "video.fill")
+                        .foregroundStyle(.gray)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.gray.opacity(0.2))
+                }
+            }
+            .frame(width: 80, height: 80)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            // Información del video
+            VStack(alignment: .leading, spacing: 6) {
+                Text(video.title)
+                    .font(.headline)
+                    .lineLimit(2)
+                Text(video.filename)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let uploader = video.uploader {
+                    Text("Por: \(uploader)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let duration = video.duration {
+                    Text("Duración: \(duration) seg")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer()
+        }
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button(action: { showingPlayer = true }) {
+                Label("Reproducir", systemImage: "play.fill")
+            }
+            Button(action: saveToPhotos) {
+                Label("Guardar en Fotos", systemImage: "photo")
+            }
+            Button(action: exportToFiles) {
+                Label("Guardar en Archivos", systemImage: "folder")
+            }
+        }
+        .sheet(isPresented: $showingPlayer) {
+            VideoPlayerView(video: video)
+        }
+        .fileExporter(
+            isPresented: $showingFileSaver,
+            document: VideoDocument(filename: video.filename),
+            contentType: .video,
+            defaultFilename: video.filename
+        ) { _ in }
+    }
+
+    private func saveToPhotos() {
+        Task {
+            do {
+                _ = try await TikTokAPIClient.shared.downloadVideoFile(named: video.filename)
+                guard let filename = video.filename.split(separator: "/").last else { return }
+                let fileManager = FileManager.default
+
+                if let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
+                    let filePath = documentsPath.appendingPathComponent(String(filename))
+
+                    await MainActor.run {
+                        PHPhotoLibrary.shared().performChanges {
+                            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: filePath)
+                        } completionHandler: { _, error in
+                            print(error?.localizedDescription ?? "Video guardado en Fotos")
+                        }
+                    }
+                }
+            } catch {
+                print("No se pudo preparar el vídeo para guardar en Fotos: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func exportToFiles() {
+        Task {
+            do {
+                _ = try await TikTokAPIClient.shared.downloadVideoFile(named: video.filename)
+                await MainActor.run {
+                    showingFileSaver = true
+                }
+            } catch {
+                print("No se pudo preparar el vídeo para guardar en Archivos: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+struct VideoPlayerView: View {
+    let video: VideoInfo
+    @Environment(\.dismiss) var dismiss
+    @State private var resolvedFileURL: URL?
+    @State private var playbackError: String?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            
+            VStack {
+                HStack {
+                    Text("Reproduciendo: \(video.title)")
+                        .foregroundStyle(.white)
+                        .font(.headline)
+                    Spacer()
+                    Button(action: { dismiss() }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white)
+                            .font(.title2)
+                    }
+                }
+                .padding()
+
+                Spacer()
+
+                if let resolvedFileURL {
+                    VideoPlayer(player: AVPlayer(url: resolvedFileURL))
+                        .frame(height: 300)
+                } else if let playbackError {
+                    Text(playbackError)
+                        .foregroundStyle(.white)
+                } else {
+                    ProgressView()
+                        .tint(.white)
+                }
+
+                Spacer()
+            }
+        }
+        .task {
+            await prepareVideoFile()
+        }
+    }
+
+    private func prepareVideoFile() async {
+        let fileManager = FileManager.default
+        let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+        let safeName = video.filename.split(separator: "/").last.map(String.init) ?? video.filename
+        let filePath = documentsPath?.appendingPathComponent(safeName)
+
+        if let filePath, fileManager.fileExists(atPath: filePath.path) {
+            resolvedFileURL = filePath
+            return
+        }
+
+        do {
+            resolvedFileURL = try await TikTokAPIClient.shared.downloadVideoFile(named: video.filename)
+        } catch {
+            playbackError = "Video no disponible: \(error.localizedDescription)"
+        }
+    }
+}
+
+struct VideoDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.video] }
+    
+    var filename: String
+    
+    init(filename: String) {
+        self.filename = filename
+    }
+    
+    init(configuration: ReadConfiguration) throws {
+        self.filename = "video.mp4"
+    }
+    
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        let fileManager = FileManager.default
+        if let documentsPath = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let filePath = documentsPath.appendingPathComponent(filename)
+            if let data = try? Data(contentsOf: filePath) {
+                return FileWrapper(regularFileWithContents: data)
+            }
+        }
+        return FileWrapper(regularFileWithContents: Data())
+    }
+}
+
+#Preview {
+    ContentView()
+}

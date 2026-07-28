@@ -1,17 +1,27 @@
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
-from app.models.download import (
-    DownloadRequest,
-    DownloadResponse,
-    DownloadedVideosResponse,
-    VideoInfo,
-)
-from app.services.tiktok_downloader import TikTokDownloadError, TikTokDownloaderService
+try:
+    from ..models.download import (
+        DownloadRequest,
+        DownloadResponse,
+        DownloadedVideosResponse,
+        VideoInfo,
+    )
+    from ..services.tiktok_downloader import TikTokDownloadError, TikTokDownloaderService
+except ImportError:  # pragma: no cover - fallback for local/script execution
+    from app.models.download import (
+        DownloadRequest,
+        DownloadResponse,
+        DownloadedVideosResponse,
+        VideoInfo,
+    )
+    from app.services.tiktok_downloader import TikTokDownloadError, TikTokDownloaderService
 
 router = APIRouter(prefix="/api/videos", tags=["videos"])
 _executor = ThreadPoolExecutor(max_workers=2)
@@ -115,19 +125,23 @@ def list_downloaded_videos(
     return DownloadedVideosResponse(videos=service.list_downloads())
 
 
-@router.get("/files/{filename}")
+@router.get("/files/{filename}", response_model=None)
 def get_video_file(
     filename: str,
     service: TikTokDownloaderService = Depends(get_downloader_service),
-) -> FileResponse:
+) -> Any:
     try:
-        file_path = service.get_file_path(filename)
+        redirect_url = service.get_file_url(filename)
     except TikTokDownloadError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
 
+    if redirect_url.startswith("http://") or redirect_url.startswith("https://"):
+        return RedirectResponse(url=redirect_url, status_code=307)
+
+    file_path = service.get_file_path(filename)
     media_type = "video/mp4"
     if file_path.suffix.lower() == ".webm":
         media_type = "video/webm"
@@ -137,3 +151,11 @@ def get_video_file(
         media_type=media_type,
         filename=file_path.name,
     )
+
+
+@router.post("/cleanup")
+def cleanup_downloads(
+    service: TikTokDownloaderService = Depends(get_downloader_service),
+) -> dict[str, str]:
+    service.cleanup_downloads()
+    return {"success": "true", "message": "Vídeos borrados del almacenamiento temporal."}
