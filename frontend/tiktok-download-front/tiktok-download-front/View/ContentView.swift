@@ -78,13 +78,13 @@ struct DownloadScreen: View {
                 }
                 .padding()
             }
-            .navigationTitle("Descargar TikTok")
+            .navigationTitle("DOWNLOADER TIKTOK")
         }
     }
 
     private var header: some View {
         VStack(spacing: 8) {
-            Text("TikTok Downloader")
+            Text("DOWNLOADER TIKTOK")
                 .font(.title2.bold())
             Text("Pega el enlace del TikTok para descargar y sigue el progreso")
                 .font(.subheadline)

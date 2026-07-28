@@ -400,6 +400,7 @@
 				DEVELOPMENT_TEAM = LKR93F9PDQ;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "DOWNLOADER TIKTOK";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Necesitamos acceso para guardar los vídeos descargados en tu biblioteca de Fotos.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -433,6 +434,7 @@
 				DEVELOPMENT_TEAM = LKR93F9PDQ;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "DOWNLOADER TIKTOK";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Necesitamos acceso para guardar los vídeos descargados en tu biblioteca de Fotos.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
