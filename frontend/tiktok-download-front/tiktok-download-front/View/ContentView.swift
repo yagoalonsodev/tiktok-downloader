@@ -194,6 +194,10 @@ struct DownloadedVideoRow: View {
     let video: VideoInfo
     @State private var showingPlayer = false
     @State private var showingFileSaver = false
+    @State private var isSavingToPhotos = false
+    @State private var photosAlertTitle = ""
+    @State private var photosAlertMessage = ""
+    @State private var showingPhotosAlert = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -248,6 +252,10 @@ struct DownloadedVideoRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Spacer()
+
+            if isSavingToPhotos {
+                ProgressView()
+            }
         }
         .padding(.vertical, 8)
         .contentShape(Rectangle())
@@ -271,30 +279,92 @@ struct DownloadedVideoRow: View {
             contentType: .video,
             defaultFilename: video.filename
         ) { _ in }
+        .alert(photosAlertTitle, isPresented: $showingPhotosAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(photosAlertMessage)
+        }
     }
 
     private func saveToPhotos() {
+        guard !isSavingToPhotos else { return }
+        isSavingToPhotos = true
+
         Task {
             do {
                 let fileURL = try await TikTokAPIClient.shared.downloadVideoFile(named: video.filename)
+                guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                    throw NSError(
+                        domain: "PhotosSave",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "No se encontró el fichero descargado."]
+                    )
+                }
 
                 let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
                 guard status == .authorized || status == .limited else {
-                    print("Permiso denegado para guardar en Fotos")
+                    await MainActor.run {
+                        isSavingToPhotos = false
+                        photosAlertTitle = "Sin permiso"
+                        photosAlertMessage = "Activa el acceso a Fotos en Ajustes > DOWNLOADER TIKTOK para guardar vídeos."
+                        showingPhotosAlert = true
+                    }
                     return
                 }
 
-                // Recorta los primeros 10 ms para evitar el frame inicial defectuoso.
-                let trimmedURL = try await Self.trimLeadingMilliseconds(from: fileURL, milliseconds: 10)
-
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: trimmedURL)
+                // Intenta recortar 10ms; si falla en dispositivo, guarda el original.
+                let urlToSave: URL
+                do {
+                    urlToSave = try await Self.trimLeadingMilliseconds(from: fileURL, milliseconds: 10)
+                } catch {
+                    print("Trim falló, se guarda el original: \(error.localizedDescription)")
+                    urlToSave = fileURL
                 }
-                try? FileManager.default.removeItem(at: trimmedURL)
-                print("Video guardado en Fotos")
+
+                try await Self.saveVideoToPhotoLibrary(at: urlToSave)
+
+                if urlToSave != fileURL {
+                    try? FileManager.default.removeItem(at: urlToSave)
+                }
+
+                await MainActor.run {
+                    isSavingToPhotos = false
+                    photosAlertTitle = "Guardado"
+                    photosAlertMessage = "El vídeo se ha guardado en tu galería."
+                    showingPhotosAlert = true
+                }
             } catch {
-                print("No se pudo guardar el vídeo en Fotos: \(error.localizedDescription)")
+                await MainActor.run {
+                    isSavingToPhotos = false
+                    photosAlertTitle = "Error"
+                    photosAlertMessage = "No se pudo guardar en Fotos: \(error.localizedDescription)"
+                    showingPhotosAlert = true
+                }
             }
+        }
+    }
+
+    private static func saveVideoToPhotoLibrary(at fileURL: URL) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges({
+                guard PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL) != nil else {
+                    return
+                }
+            }, completionHandler: { success, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if success {
+                    continuation.resume()
+                } else {
+                    continuation.resume(
+                        throwing: NSError(
+                            domain: "PhotosSave",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "Photos rechazó el vídeo (formato no compatible)."]
+                        )
+                    )
+                }
+            })
         }
     }
 
@@ -302,71 +372,73 @@ struct DownloadedVideoRow: View {
     private static func trimLeadingMilliseconds(from sourceURL: URL, milliseconds: Int) async throws -> URL {
         let asset = AVURLAsset(url: sourceURL)
         let duration = try await asset.load(.duration)
-        let timescale: CMTimeScale = 600
         let start = CMTime(value: CMTimeValue(milliseconds), timescale: 1000)
-        let safeStart = CMTimeMinimum(start, CMTimeMaximum(duration - CMTime(value: 1, timescale: timescale), .zero))
+        let safeStart = CMTimeMinimum(start, CMTimeMaximum(CMTimeSubtract(duration, CMTime(value: 1, timescale: 600)), .zero))
         let trimDuration = CMTimeSubtract(duration, safeStart)
 
-        guard trimDuration.seconds > 0 else {
+        guard CMTimeGetSeconds(trimDuration) > 0.05 else {
             return sourceURL
         }
 
-        let composition = AVMutableComposition()
-        guard
-            let videoTrack = try await asset.loadTracks(withMediaType: .video).first,
-            let compositionVideoTrack = composition.addMutableTrack(
-                withMediaType: .video,
-                preferredTrackID: kCMPersistentTrackID_Invalid
-            )
-        else {
-            throw URLError(.cannotDecodeContentData)
-        }
-
         let timeRange = CMTimeRange(start: safeStart, duration: trimDuration)
-        try compositionVideoTrack.insertTimeRange(timeRange, of: videoTrack, at: .zero)
-
-        if let preferredTransform = try? await videoTrack.load(.preferredTransform) {
-            compositionVideoTrack.preferredTransform = preferredTransform
-        }
-
-        if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first,
-           let compositionAudioTrack = composition.addMutableTrack(
-               withMediaType: .audio,
-               preferredTrackID: kCMPersistentTrackID_Invalid
-           ) {
-            try? compositionAudioTrack.insertTimeRange(timeRange, of: audioTrack, at: .zero)
-        }
-
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("trimmed-\(UUID().uuidString).mp4")
 
-        guard let exportSession = AVAssetExportSession(
-            asset: composition,
-            presetName: AVAssetExportPresetHighestQuality
-        ) else {
-            throw URLError(.cannotWriteToFile)
-        }
+        let presets = [
+            AVAssetExportPresetHighestQuality,
+            AVAssetExportPreset1920x1080,
+            AVAssetExportPreset1280x720,
+            AVAssetExportPresetMediumQuality,
+            AVAssetExportPresetPassthrough,
+        ]
 
-        exportSession.shouldOptimizeForNetworkUse = true
+        var lastError: Error = URLError(.cannotWriteToFile)
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            exportSession.outputURL = outputURL
-            exportSession.outputFileType = .mp4
-            exportSession.exportAsynchronously {
-                continuation.resume()
+        for preset in presets {
+            guard let exportSession = AVAssetExportSession(asset: asset, presetName: preset) else {
+                continue
+            }
+
+            let compatibleTypes = exportSession.supportedFileTypes
+            let fileType: AVFileType = compatibleTypes.contains(.mp4)
+                ? .mp4
+                : (compatibleTypes.contains(.mov) ? .mov : (compatibleTypes.first ?? .mp4))
+
+            if fileType == .mov {
+                let movURL = outputURL.deletingPathExtension().appendingPathExtension("mov")
+                try? FileManager.default.removeItem(at: movURL)
+                exportSession.outputURL = movURL
+            } else {
+                try? FileManager.default.removeItem(at: outputURL)
+                exportSession.outputURL = outputURL
+            }
+
+            exportSession.outputFileType = fileType
+            exportSession.timeRange = timeRange
+            exportSession.shouldOptimizeForNetworkUse = true
+
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                exportSession.exportAsynchronously {
+                    continuation.resume()
+                }
+            }
+
+            switch exportSession.status {
+            case .completed:
+                if let url = exportSession.outputURL,
+                   FileManager.default.fileExists(atPath: url.path) {
+                    return url
+                }
+            case .failed:
+                lastError = exportSession.error ?? lastError
+            case .cancelled:
+                lastError = URLError(.cancelled)
+            default:
+                break
             }
         }
 
-        switch exportSession.status {
-        case .completed:
-            return outputURL
-        case .failed:
-            throw exportSession.error ?? URLError(.cannotWriteToFile)
-        case .cancelled:
-            throw URLError(.cancelled)
-        default:
-            throw URLError(.cannotWriteToFile)
-        }
+        throw lastError
     }
 
     private func exportToFiles() {
