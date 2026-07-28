@@ -7,6 +7,7 @@
 
 import SwiftUI
 import Combine
+import UIKit
 
 @MainActor
 final class DownloadViewModel: ObservableObject {
@@ -17,6 +18,8 @@ final class DownloadViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var videos: [VideoInfo] = []
     @Published var isConnected = false
+
+    private var isCleaningBucket = false
 
     func checkConnection() async {
         do {
@@ -41,6 +44,38 @@ final class DownloadViewModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
             statusMessage = "No se pudo cargar la lista de descargas"
+        }
+    }
+
+    /// Vacía el bucket remoto y la lista local al pasar la app a segundo plano / cerrarla.
+    func clearBucketOnAppClose() {
+        guard !isCleaningBucket else { return }
+        isCleaningBucket = true
+        videos = []
+        statusMessage = "Almacenamiento limpiado"
+
+        var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "cleanup-bucket") {
+            if backgroundTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTaskID)
+                backgroundTaskID = .invalid
+            }
+        }
+
+        Task {
+            defer {
+                self.isCleaningBucket = false
+                if backgroundTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTaskID)
+                    backgroundTaskID = .invalid
+                }
+            }
+
+            do {
+                try await TikTokAPIClient.shared.cleanupVideos()
+            } catch {
+                print("No se pudo vaciar el bucket al cerrar: \(error.localizedDescription)")
+            }
         }
     }
 

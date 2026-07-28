@@ -57,9 +57,14 @@ final class TikTokAPIClient {
     }
 
     func cleanupVideos() async throws {
-        let url = BackendConfig.apiBaseURL.appendingPathComponent("api/videos/cleanup")
+        let url = BackendConfig.apiBaseURL
+            .appendingPathComponent("api")
+            .appendingPathComponent("videos")
+            .appendingPathComponent("cleanup")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
 
         let (_, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {

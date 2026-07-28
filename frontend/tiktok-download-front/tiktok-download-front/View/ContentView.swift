@@ -13,6 +13,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var viewModel = DownloadViewModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView {
@@ -28,6 +29,11 @@ struct ContentView: View {
         }
         .task {
             await viewModel.checkConnection()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                viewModel.clearBucketOnAppClose()
+            }
         }
     }
 }
