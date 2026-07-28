@@ -312,13 +312,18 @@ struct DownloadedVideoRow: View {
                     return
                 }
 
-                // Intenta recortar 10ms; si falla en dispositivo, guarda el original.
+                // Recorta los primeros 10 ms; si falla, no se guarda nada.
                 let urlToSave: URL
                 do {
                     urlToSave = try await Self.trimLeadingMilliseconds(from: fileURL, milliseconds: 10)
                 } catch {
-                    print("Trim falló, se guarda el original: \(error.localizedDescription)")
-                    urlToSave = fileURL
+                    await MainActor.run {
+                        isSavingToPhotos = false
+                        photosAlertTitle = "Error al recortar"
+                        photosAlertMessage = "No se pudo preparar el vídeo para guardar: \(error.localizedDescription)"
+                        showingPhotosAlert = true
+                    }
+                    return
                 }
 
                 try await Self.saveVideoToPhotoLibrary(at: urlToSave)
