@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime
@@ -160,16 +161,20 @@ class SupabaseStorageClient:
             return None
 
         try:
-            response = requests.get(
-                self._authenticated_object_url(object_name),
-                headers=self._headers(),
-                timeout=30,
-            )
+            # Prefer public/signed URLs: the authenticated object endpoint can
+            # serve stale CDN content for this project and break list/cleanup.
+            if self.public_bucket:
+                url = f"{self.public_url(object_name)}?t={int(time.time() * 1000)}"
+                response = requests.get(url, timeout=30)
+            else:
+                url = self.create_signed_url(object_name, expires_in=60)
+                response = requests.get(url, timeout=30)
+
             if response.status_code == 404:
                 return None
             response.raise_for_status()
             return response.json()
-        except requests.RequestException:
+        except (requests.RequestException, TikTokDownloadError, ValueError, json.JSONDecodeError):
             return None
 
     def list_objects(self, prefix: str = "") -> list[str]:
@@ -523,6 +528,7 @@ class TikTokDownloaderService:
             to_delete.extend(self._storage.list_objects("metadata/"))
             if to_delete:
                 self._storage.delete_objects(to_delete)
+            # Always rewrite metadata last so list/cleanup stay consistent.
             self._storage.upload_json("metadata/videos.json", {"videos": []})
 
         if self._output_dir.exists():
