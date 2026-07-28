@@ -20,6 +20,7 @@ final class DownloadViewModel: ObservableObject {
     @Published var isConnected = false
 
     private var isCleaningBucket = false
+    private let pendingCleanupKey = "pendingBucketCleanupAfterTerminate"
 
     func checkConnection() async {
         do {
@@ -47,15 +48,53 @@ final class DownloadViewModel: ObservableObject {
         }
     }
 
-    /// Vacía el bucket remoto y la lista local al pasar la app a segundo plano / cerrarla.
-    func clearBucketOnAppClose() {
+    /// La app volvió a primer plano (Control Center, otra app, etc.): no hay que limpiar.
+    func markSessionResumed() {
+        UserDefaults.standard.set(false, forKey: pendingCleanupKey)
+    }
+
+    /// La app pasó a background. Solo marca; no vacía el bucket.
+    func markSessionInterrupted() {
+        UserDefaults.standard.set(true, forKey: pendingCleanupKey)
+    }
+
+    /// Si la sesión anterior se cerró del todo (nunca volvió a active), vacía el bucket.
+    func cleanupIfPreviousSessionWasTerminated() async {
+        guard UserDefaults.standard.bool(forKey: pendingCleanupKey) else { return }
+        UserDefaults.standard.set(false, forKey: pendingCleanupKey)
+        await performBucketCleanup(clearLocalList: true)
+    }
+
+    /// Cierre notificado por iOS (`willTerminate`).
+    func clearBucketOnAppTerminate() {
+        UserDefaults.standard.set(false, forKey: pendingCleanupKey)
+        videos = []
+        performBucketCleanupDetached()
+    }
+
+    private func performBucketCleanup(clearLocalList: Bool) async {
         guard !isCleaningBucket else { return }
         isCleaningBucket = true
-        videos = []
-        statusMessage = "Almacenamiento limpiado"
+        defer { isCleaningBucket = false }
+
+        if clearLocalList {
+            videos = []
+            statusMessage = "Almacenamiento limpiado"
+        }
+
+        do {
+            try await TikTokAPIClient.shared.cleanupVideos()
+        } catch {
+            print("No se pudo vaciar el bucket: \(error.localizedDescription)")
+        }
+    }
+
+    private func performBucketCleanupDetached() {
+        guard !isCleaningBucket else { return }
+        isCleaningBucket = true
 
         var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "cleanup-bucket") {
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "cleanup-bucket-terminate") {
             if backgroundTaskID != .invalid {
                 UIApplication.shared.endBackgroundTask(backgroundTaskID)
                 backgroundTaskID = .invalid
@@ -70,11 +109,10 @@ final class DownloadViewModel: ObservableObject {
                     backgroundTaskID = .invalid
                 }
             }
-
             do {
                 try await TikTokAPIClient.shared.cleanupVideos()
             } catch {
-                print("No se pudo vaciar el bucket al cerrar: \(error.localizedDescription)")
+                print("No se pudo vaciar el bucket al terminar: \(error.localizedDescription)")
             }
         }
     }

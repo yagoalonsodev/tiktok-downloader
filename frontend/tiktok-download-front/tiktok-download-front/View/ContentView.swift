@@ -5,6 +5,7 @@
 //  Created by Yago Alonso on 29/06/2026.
 //
 import SwiftUI
+import UIKit
 import AVFoundation
 import AVKit
 import Photos
@@ -28,12 +29,25 @@ struct ContentView: View {
                 }
         }
         .task {
+            // Si la app se cerró del todo en la sesión anterior, vacía el bucket ahora.
+            await viewModel.cleanupIfPreviousSessionWasTerminated()
             await viewModel.checkConnection()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                viewModel.clearBucketOnAppClose()
+            switch newPhase {
+            case .active:
+                // Centro de control / volver de otra app: no borrar.
+                viewModel.markSessionResumed()
+            case .background:
+                // Solo marca interrupción; no limpia (evita segundo plano y Control Center).
+                viewModel.markSessionInterrupted()
+            default:
+                break
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            // Cierre ordenado del sistema (cuando iOS lo notifica).
+            viewModel.clearBucketOnAppTerminate()
         }
     }
 }
