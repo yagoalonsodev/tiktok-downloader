@@ -264,13 +264,88 @@ struct DownloadedVideoRow: View {
                     return
                 }
 
+                // Recorta los primeros 10 ms para evitar el frame inicial defectuoso.
+                let trimmedURL = try await Self.trimLeadingMilliseconds(from: fileURL, milliseconds: 10)
+
                 try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: trimmedURL)
                 }
+                try? FileManager.default.removeItem(at: trimmedURL)
                 print("Video guardado en Fotos")
             } catch {
                 print("No se pudo guardar el vídeo en Fotos: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Exporta una copia del vídeo sin los primeros `milliseconds` del inicio.
+    private static func trimLeadingMilliseconds(from sourceURL: URL, milliseconds: Int) async throws -> URL {
+        let asset = AVURLAsset(url: sourceURL)
+        let duration = try await asset.load(.duration)
+        let timescale: CMTimeScale = 600
+        let start = CMTime(value: CMTimeValue(milliseconds), timescale: 1000)
+        let safeStart = CMTimeMinimum(start, CMTimeMaximum(duration - CMTime(value: 1, timescale: timescale), .zero))
+        let trimDuration = CMTimeSubtract(duration, safeStart)
+
+        guard trimDuration.seconds > 0 else {
+            return sourceURL
+        }
+
+        let composition = AVMutableComposition()
+        guard
+            let videoTrack = try await asset.loadTracks(withMediaType: .video).first,
+            let compositionVideoTrack = composition.addMutableTrack(
+                withMediaType: .video,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+            )
+        else {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        let timeRange = CMTimeRange(start: safeStart, duration: trimDuration)
+        try compositionVideoTrack.insertTimeRange(timeRange, of: videoTrack, at: .zero)
+
+        if let preferredTransform = try? await videoTrack.load(.preferredTransform) {
+            compositionVideoTrack.preferredTransform = preferredTransform
+        }
+
+        if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first,
+           let compositionAudioTrack = composition.addMutableTrack(
+               withMediaType: .audio,
+               preferredTrackID: kCMPersistentTrackID_Invalid
+           ) {
+            try? compositionAudioTrack.insertTimeRange(timeRange, of: audioTrack, at: .zero)
+        }
+
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trimmed-\(UUID().uuidString).mp4")
+
+        guard let exportSession = AVAssetExportSession(
+            asset: composition,
+            presetName: AVAssetExportPresetHighestQuality
+        ) else {
+            throw URLError(.cannotWriteToFile)
+        }
+
+        exportSession.shouldOptimizeForNetworkUse = true
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            exportSession.outputURL = outputURL
+            exportSession.outputFileType = .mp4
+            exportSession.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+
+        switch exportSession.status {
+        case .completed:
+            return outputURL
+        case .failed:
+            throw exportSession.error ?? URLError(.cannotWriteToFile)
+        case .cancelled:
+            throw URLError(.cancelled)
+        default:
+            throw URLError(.cannotWriteToFile)
         }
     }
 
